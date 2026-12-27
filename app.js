@@ -1,40 +1,10 @@
 const crypto = require('node:crypto');
 const express = require('express');
-const session = require('express-session');
 const mysql = require('mysql2');
+const session = require('express-session');
 const bcrypt = require('bcryptjs');
 
 const app = express();
-
-// View engine and body/static middleware
-app.set('view engine', 'ejs');
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static('public'));
-
-// Session middleware
-app.use(session({
-  secret: process.env.SESSION_SECRET || 'cspc-events-dev-secret',
-  resave: false,
-  saveUninitialized: true,
-  cookie: { httpOnly: true, sameSite: 'lax' }
-}));
-
-// Built-in CSRF middleware (attaches token to views & verifies on POST/PUT/PATCH/DELETE)
-app.use((req, res, next) => {
-  if (!req.session.csrfToken) {
-    req.session.csrfToken = crypto.randomBytes(32).toString('hex');
-  }
-  res.locals.csrfToken = req.session.csrfToken;
-  res.locals.user = req.session.user || null;
-
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-    const token = req.body && req.body._csrf;
-    if (!token || token !== req.session.csrfToken) {
-      return res.status(403).send('Invalid or missing CSRF token');
-    }
-  }
-  next();
-});
 
 // Database connection
 const db = mysql.createConnection({
@@ -53,214 +23,671 @@ db.connect((err) => {
   console.log('Connected to MySQL');
 });
 
-// Auth helpers (no role column in accounts table, so staff is checked by @cspc.edu.ph email)
-function requireAuth(req, res, next) {
-  if (!req.session.user) {
-    return res.redirect('/login');
+app.set('view engine', 'ejs');
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+app.use(express.static('public'));
+
+app.use(session({
+  secret: process.env.SESSION_SECRET || 'change-this-development-session-secret',
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: false,
+    maxAge: 1000 * 60 * 60 * 2
+  }
+}));
+
+// Built-in CSRF middleware (attaches token to views & verifies on mutating requests)
+app.use((req, res, next) => {
+  if (!req.session.csrfToken) {
+    req.session.csrfToken = crypto.randomBytes(32).toString('hex');
+  }
+  res.locals.csrfToken = req.session.csrfToken;
+  res.locals.user = req.session.user || null;
+
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const token = req.body && req.body._csrf;
+    if (!token || token !== req.session.csrfToken) {
+      return res.status(403).send('Invalid or missing CSRF token');
+    }
   }
   next();
-}
+});
 
-function isStaff(user) {
-  return Boolean(
-    user &&
-    user.email &&
-    user.email.endsWith('@cspc.edu.ph') &&
-    !user.email.endsWith('@my.cspc.edu.ph')
-  );
-}
-
-function requireStaff(req, res, next) {
-  if (!isStaff(req.session.user)) {
-    return res.status(403).send('Forbidden: staff access required');
-  }
+app.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
   next();
-}
+});
 
-function escapeHtml(value = '') {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-// Public routes
+// Health check
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
 
+// Homepage
 app.get('/', (req, res) => {
-  res.render('index');
+  res.render('index', { user: req.session.user || null });
 });
 
-app.get('/api/events', async (req, res) => {
-  try {
-    const [rows] = await db.promise().query('SELECT * FROM events ORDER BY eventDate ASC');
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: 'Database error' });
+// Public calendar: only approved events are published.
+app.get('/api/events', (req, res) => {
+  const sql = `
+    SELECT
+      eventId,
+      eventName,
+      description,
+      DATE_FORMAT(eventDate, '%Y-%m-%d') AS startDate,
+      DATE_FORMAT(
+        DATE_ADD(eventDate, INTERVAL duration - 1 DAY),
+        '%Y-%m-%d'
+      ) AS lastDate,
+      TIME_FORMAT(startTime, '%H:%i:%s') AS startTime,
+      TIME_FORMAT(endTime, '%H:%i:%s') AS endTime,
+      duration,
+      venueName
+    FROM events
+    INNER JOIN venues ON events.venueId = venues.venueId
+    WHERE approvalStatus = 'approved'
+    ORDER BY eventDate, startTime
+  `;
+
+  db.query(sql, (err, rows) => {
+    if (err) {
+      console.error('Public events query error:', err);
+      return res.status(500).json({ error: 'Unable to load events.' });
+    }
+
+    const calendarEvents = rows.map((event) => ({
+      id: event.eventId,
+      title: event.eventName,
+      start: `${event.startDate}T${event.startTime}`,
+      end: `${event.lastDate}T${event.endTime}`,
+      extendedProps: {
+        description: event.description,
+        venue: event.venueName,
+        duration: event.duration
+      }
+    }));
+
+    return res.json(calendarEvents);
+  });
+});
+
+// Ordinary user dashboard. Show only approved future/current events the user heads or co-heads.
+app.get('/dashboard', (req, res) => {
+  if (!req.session.user) {
+    return res.redirect('/login');
   }
+
+  const sql = `
+    SELECT
+      events.eventId,
+      events.eventName,
+      events.description,
+      DATE_FORMAT(events.eventDate, '%Y-%m-%d') AS eventDate,
+      DATE_FORMAT(
+        DATE_ADD(events.eventDate, INTERVAL events.duration - 1 DAY),
+        '%Y-%m-%d'
+      ) AS lastDate,
+      TIME_FORMAT(events.startTime, '%h:%i %p') AS startTime,
+      TIME_FORMAT(events.endTime, '%h:%i %p') AS endTime,
+      events.duration,
+      events.approvalStatus,
+      venues.venueName
+    FROM events
+    INNER JOIN venues ON events.venueId = venues.venueId
+    WHERE events.approvalStatus = 'approved'
+      AND (events.headId = ? OR events.coHeadId = ?)
+      AND DATE_ADD(events.eventDate, INTERVAL events.duration - 1 DAY) >= CURDATE()
+    ORDER BY events.eventDate, events.startTime
+  `;
+
+  db.query(sql, [req.session.user.accountId, req.session.user.accountId], (err, upcomingEvents) => {
+    if (err) {
+      console.error('Dashboard events query error:', err);
+      return res.status(500).send('Unable to load your dashboard right now.');
+    }
+
+    return res.render('dashboard', {
+      user: req.session.user,
+      upcomingEvents
+    });
+  });
 });
 
-// Auth routes
+// Event proposal form
+app.get('/events/new', (req, res) => {
+  if (!req.session.user) return res.redirect('/login');
+
+  const venuesSql = `
+    SELECT venueId, venueName
+    FROM venues
+    WHERE LOWER(venueStatus) = 'available'
+    ORDER BY venueName
+  `;
+  const accountsSql = `
+    SELECT accountId, firstName, lastName, email
+    FROM accounts
+    WHERE accountId <> ?
+    ORDER BY firstName, lastName
+  `;
+  const departmentsSql = `
+    SELECT departmentId, departmentName, departmentCode
+    FROM departments
+    ORDER BY departmentName
+  `;
+
+  db.query(venuesSql, (venueErr, venues) => {
+    if (venueErr) {
+      console.error('Available venues query error:', venueErr);
+      return res.status(500).send('Unable to load venues right now.');
+    }
+
+    db.query(accountsSql, [req.session.user.accountId], (accountErr, accounts) => {
+      if (accountErr) {
+        console.error('Co-head accounts query error:', accountErr);
+        return res.status(500).send('Unable to load account choices right now.');
+      }
+
+      db.query(departmentsSql, (departmentErr, departments) => {
+        if (departmentErr) {
+          console.error('Departments query error:', departmentErr);
+          return res.status(500).send('Unable to load departments right now.');
+        }
+
+        return res.render('event_form', {
+          user: req.session.user,
+          venues,
+          accounts,
+          departments,
+          error: null,
+          formData: {}
+        });
+      });
+    });
+  });
+});
+
+// Submit a proposal
+app.post('/events/new', (req, res) => {
+  if (!req.session.user) return res.redirect('/login');
+
+  const eventName = String(req.body.eventName || '').trim();
+  const description = String(req.body.description || '').trim();
+  const eventDate = String(req.body.eventDate || '').trim();
+  const startTime = String(req.body.startTime || '').trim();
+  const endTime = String(req.body.endTime || '').trim();
+  const duration = Number.parseInt(req.body.duration, 10);
+  const venueId = Number.parseInt(req.body.venueId, 10);
+  const eventScope = String(req.body.eventScope || 'Campus-wide').trim();
+  const departmentInput = String(req.body.departmentId || '').trim();
+  const departmentId = departmentInput ? Number.parseInt(departmentInput, 10) : null;
+  const coHeadInput = String(req.body.coHeadId || '').trim();
+  const coHeadId = coHeadInput ? Number.parseInt(coHeadInput, 10) : null;
+  const formData = {
+    eventName,
+    description,
+    eventDate,
+    startTime,
+    endTime,
+    duration,
+    venueId,
+    eventScope,
+    departmentId: departmentInput,
+    coHeadId: coHeadInput
+  };
+
+  const renderError = (message, statusCode = 400) => {
+    const venuesSql = `SELECT venueId, venueName FROM venues WHERE LOWER(venueStatus) = 'available' ORDER BY venueName`;
+    const accountsSql = `SELECT accountId, firstName, lastName, email FROM accounts WHERE accountId <> ? ORDER BY firstName, lastName`;
+    const departmentsSql = `SELECT departmentId, departmentName, departmentCode FROM departments ORDER BY departmentName`;
+    db.query(venuesSql, (venueErr, venues) => {
+      if (venueErr) return res.status(500).send('Unable to reload venues.');
+      db.query(accountsSql, [req.session.user.accountId], (accountErr, accounts) => {
+        if (accountErr) return res.status(500).send('Unable to reload account choices.');
+        db.query(departmentsSql, (departmentErr, departments) => {
+          if (departmentErr) return res.status(500).send('Unable to reload departments.');
+          return res.status(statusCode).render('event_form', {
+            user: req.session.user,
+            venues,
+            accounts,
+            departments,
+            error: message,
+            formData
+          });
+        });
+      });
+    });
+  };
+
+  const parsedDate = new Date(`${eventDate}T00:00:00Z`);
+  const validDate =
+    /^\d{4}-\d{2}-\d{2}$/.test(eventDate) &&
+    !Number.isNaN(parsedDate.getTime()) &&
+    parsedDate.toISOString().slice(0, 10) === eventDate;
+
+  if (
+    !eventName ||
+    !description ||
+    !validDate ||
+    !startTime ||
+    !endTime ||
+    !Number.isInteger(venueId) ||
+    venueId < 1 ||
+    !Number.isInteger(duration) ||
+    duration < 1 ||
+    duration > 365
+  ) {
+    return renderError('Please complete all required fields. Duration must be between 1 and 365 days.');
+  }
+
+  if (!['Campus-wide', 'Department-specific'].includes(eventScope)) {
+    return renderError('Please select a valid event scope.');
+  }
+
+  if (eventScope !== 'Campus-wide' && (!Number.isInteger(departmentId) || departmentId < 1)) {
+    return renderError('Please choose a department for a department-specific event.');
+  }
+
+  if (startTime >= endTime) {
+    return renderError('The end time must be later than the start time for each event day.');
+  }
+
+  const validCoHead = (callback) => {
+    if (coHeadId === null) return callback(null, null);
+    if (!Number.isInteger(coHeadId) || coHeadId === req.session.user.accountId) {
+      return callback(new Error('Please choose a valid co-head other than yourself.'));
+    }
+    db.query('SELECT accountId FROM accounts WHERE accountId = ? LIMIT 1', [coHeadId], (err, rows) => {
+      if (err) return callback(err);
+      if (!rows.length) return callback(new Error('The selected co-head account does not exist.'));
+      return callback(null, coHeadId);
+    });
+  };
+
+  validCoHead((coHeadErr, confirmedCoHeadId) => {
+    if (coHeadErr) return renderError(coHeadErr.message);
+
+    db.query(
+      `SELECT venueId FROM venues WHERE venueId = ? AND LOWER(venueStatus) = 'available' LIMIT 1`,
+      [venueId],
+      (venueErr, availableVenues) => {
+        if (venueErr) {
+          console.error('Venue validation query error:', venueErr);
+          return res.status(500).send('Unable to verify the selected venue right now.');
+        }
+        if (!availableVenues.length) {
+          return renderError('Please choose a venue that is currently available.');
+        }
+
+        const confirmDepartment = (callback) => {
+          if (eventScope === 'Campus-wide') return callback(null, null);
+          db.query(
+            'SELECT departmentId FROM departments WHERE departmentId = ? LIMIT 1',
+            [departmentId],
+            (departmentErr, rows) => {
+              if (departmentErr) return callback(departmentErr);
+              if (!rows.length) return callback(new Error('The selected department does not exist.'));
+              return callback(null, departmentId);
+            }
+          );
+        };
+
+        confirmDepartment((departmentErr, confirmedDepartmentId) => {
+          if (departmentErr) {
+            if (departmentErr.message === 'The selected department does not exist.') {
+              return renderError(departmentErr.message);
+            }
+            console.error('Department validation query error:', departmentErr);
+            return res.status(500).send('Unable to verify the selected department right now.');
+          }
+
+          const conflictSql = `
+            SELECT eventId
+            FROM events
+            WHERE venueId = ?
+              AND approvalStatus IN ('pending', 'approved')
+              AND eventDate < DATE_ADD(?, INTERVAL ? DAY)
+              AND DATE_ADD(eventDate, INTERVAL duration DAY) > ?
+            LIMIT 1
+          `;
+
+          db.query(conflictSql, [venueId, eventDate, duration, eventDate], (conflictErr, conflicts) => {
+            if (conflictErr) {
+              console.error('Venue conflict query error:', conflictErr);
+              return res.status(500).send('Unable to check venue availability right now.');
+            }
+            if (conflicts.length) {
+              return renderError('This venue is already reserved for at least one day in the selected duration. Please choose another venue or date.');
+            }
+
+            const insertSql = `
+              INSERT INTO events
+                (eventName, description, headId, coHeadId, eventDate, startTime, endTime, venueId, eventScope, departmentId, duration, approvalStatus)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            `;
+            const values = [
+              eventName,
+              description,
+              req.session.user.accountId,
+              confirmedCoHeadId,
+              eventDate,
+              startTime,
+              endTime,
+              venueId,
+              eventScope,
+              confirmedDepartmentId,
+              duration
+            ];
+
+            db.query(insertSql, values, (insertErr) => {
+              if (insertErr) {
+                console.error('Event proposal insert error:', insertErr);
+                return res.status(500).send('Unable to submit the event proposal right now. Check that your events table matches the provided structure.');
+              }
+              return res.redirect('/dashboard');
+            });
+          });
+        });
+      }
+    );
+  });
+});
+
+// Admin API: retrieve proposals for the review dashboard.
+app.get('/api/admin/event-proposals', (req, res) => {
+  if (!req.session.admin) {
+    return res.status(401).json({ error: 'Admin login required.' });
+  }
+
+  const allowedStatuses = ['pending', 'approved', 'rejected', 'cancelled', 'all'];
+  const requestedStatus = String(req.query.status || 'pending').toLowerCase();
+  const status = allowedStatuses.includes(requestedStatus) ? requestedStatus : 'pending';
+
+  const sql = `
+    SELECT
+      events.eventId AS id,
+      events.eventName AS title,
+      events.description,
+      CONCAT(head.firstName, ' ', head.lastName) AS organizerName,
+      events.eventScope AS category,
+      venues.venueName AS venue,
+      DATE_FORMAT(events.eventDate, '%Y-%m-%d') AS eventDate,
+      TIME_FORMAT(events.startTime, '%H:%i:%s') AS startTime,
+      TIME_FORMAT(events.endTime, '%H:%i:%s') AS endTime,
+      events.duration,
+      events.approvalStatus AS status,
+      DATE_FORMAT(events.createdAt, '%Y-%m-%d %H:%i:%s') AS submittedAt,
+      NULL AS reviewNote
+    FROM events
+    INNER JOIN accounts AS head ON events.headId = head.accountId
+    INNER JOIN venues ON events.venueId = venues.venueId
+    WHERE (? = 'all' OR events.approvalStatus = ?)
+    ORDER BY FIELD(events.approvalStatus, 'pending', 'approved', 'rejected', 'cancelled'), events.createdAt DESC
+  `;
+
+  db.query(sql, [status, status], (err, events) => {
+    if (err) {
+      console.error('Admin event proposals query error:', err);
+      return res.status(500).json({ error: 'Unable to load event proposals.' });
+    }
+    return res.json({ events });
+  });
+});
+
+// Admin API: approve, reject, or cancel an event proposal.
+app.post('/api/admin/event-proposals/:id/decision', (req, res) => {
+  if (!req.session.admin) {
+    return res.status(401).json({ error: 'Admin login required.' });
+  }
+
+  const eventId = Number.parseInt(req.params.id, 10);
+  const status = String(req.body.status || '').toLowerCase();
+  const reviewNote = String(req.body.reviewNote || '').trim();
+
+  if (
+    !Number.isInteger(eventId) ||
+    eventId < 1 ||
+    !['approved', 'rejected', 'cancelled'].includes(status)
+  ) {
+    return res.status(400).json({ error: 'Invalid event ID or decision.' });
+  }
+
+  const expectedStatus = status === 'cancelled' ? 'approved' : 'pending';
+
+  const updateSql = `
+    UPDATE events
+    SET approvalStatus = ?
+    WHERE eventId = ?
+      AND approvalStatus = ?
+  `;
+
+  db.query(updateSql, [status, eventId, expectedStatus], (err, result) => {
+    if (err) {
+      console.error('Admin event decision update error:', err);
+      return res.status(500).json({
+        error: 'Unable to update this event. Check the approvalStatus column in your database.'
+      });
+    }
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        error: status === 'cancelled'
+          ? 'Approved event not found. It may already have been cancelled or changed.'
+          : 'Pending proposal not found. It may already have been reviewed.'
+      });
+    }
+
+    const fetchSql = `
+      SELECT
+        events.eventId AS id,
+        events.eventName AS title,
+        events.description,
+        CONCAT(head.firstName, ' ', head.lastName) AS organizerName,
+        events.eventScope AS category,
+        venues.venueName AS venue,
+        DATE_FORMAT(events.eventDate, '%Y-%m-%d') AS eventDate,
+        TIME_FORMAT(events.startTime, '%H:%i:%s') AS startTime,
+        TIME_FORMAT(events.endTime, '%H:%i:%s') AS endTime,
+        events.duration,
+        events.approvalStatus AS status,
+        DATE_FORMAT(events.createdAt, '%Y-%m-%d %H:%i:%s') AS submittedAt,
+        NULL AS reviewNote
+      FROM events
+      INNER JOIN accounts AS head ON events.headId = head.accountId
+      INNER JOIN venues ON events.venueId = venues.venueId
+      WHERE events.eventId = ?
+    `;
+
+    db.query(fetchSql, [eventId], (fetchErr, rows) => {
+      if (fetchErr) {
+        console.error('Admin event decision fetch error:', fetchErr);
+        return res.status(500).json({
+          error: 'The status was saved, but the updated event could not be loaded.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        event: rows[0],
+        reviewNote
+      });
+    });
+  });
+});
+
+// Admin dashboard - admins only
+app.get('/admin', (req, res) => {
+  if (!req.session.admin) {
+    return res.redirect('/login');
+  }
+  res.render('admin');
+});
+
+// Login page
 app.get('/login', (req, res) => {
+  if (req.session.admin) {
+    return res.redirect('/admin');
+  }
+  if (req.session.user) {
+    return res.redirect('/');
+  }
   res.render('login', { error: null });
 });
 
-app.post('/login', async (req, res) => {
-  const { username, password } = req.body || {};
-  if (!username || !password) {
-    return res.status(401).render('login', { error: 'Username and password are required.' });
+// Shared login for admins and ordinary users
+app.post('/login', (req, res) => {
+  const identifier = String(req.body.email || '').trim();
+  const password = String(req.body.password || '');
+
+  if (!identifier || !password) {
+    return res.status(400).render('login', {
+      error: 'Please enter your email or admin number and password.'
+    });
   }
 
-  try {
-    const [rows] = await db.promise().query(
-      'SELECT accountId, firstName, lastName, username, passwordHash, email, accountStatus FROM accounts WHERE username = ? LIMIT 1',
-      [username.trim()]
-    );
-    const account = rows[0];
-    if (!account || account.accountStatus !== 'active') {
-      return res.status(401).render('login', { error: 'Invalid username or password.' });
+  const adminSql = `
+    SELECT adminID, adminnumber, adminpasswordHash
+    FROM admin
+    WHERE adminnumber = ?
+    LIMIT 1
+  `;
+
+  db.query(adminSql, [identifier], async (err, adminResults) => {
+    if (err) {
+      console.error('Admin login database error:', err);
+      return res.status(500).render('login', {
+        error: 'Something went wrong. Please try again.'
+      });
     }
 
-    const match = await bcrypt.compare(password, account.passwordHash);
-    if (!match) {
-      return res.status(401).render('login', { error: 'Invalid username or password.' });
+    try {
+      if (adminResults.length > 0) {
+        const admin = adminResults[0];
+        const passwordMatches = await bcrypt.compare(password, admin.adminpasswordHash);
+
+        if (!passwordMatches) {
+          return res.status(401).render('login', {
+            error: 'Invalid email/admin number or password.'
+          });
+        }
+
+        return req.session.regenerate((sessionErr) => {
+          if (sessionErr) {
+            console.error('Admin session error:', sessionErr);
+            return res.status(500).render('login', {
+              error: 'Unable to log in right now. Please try again.'
+            });
+          }
+
+          req.session.admin = {
+            adminID: admin.adminID,
+            adminnumber: admin.adminnumber
+          };
+
+          req.session.save((saveErr) => {
+            if (saveErr) {
+              console.error('Admin session save error:', saveErr);
+              return res.status(500).render('login', {
+                error: 'Unable to log in right now. Please try again.'
+              });
+            }
+            return res.redirect('/admin');
+          });
+        });
+      }
+
+      const email = identifier.toLowerCase();
+      const userSql = `
+        SELECT accountId, firstName, lastName, email, passwordHash
+        FROM accounts
+        WHERE email = ?
+        LIMIT 1
+      `;
+
+      db.query(userSql, [email], async (userErr, userResults) => {
+        if (userErr) {
+          console.error('User login database error:', userErr);
+          return res.status(500).render('login', {
+            error: 'Something went wrong. Please try again.'
+          });
+        }
+
+        if (userResults.length === 0) {
+          return res.status(401).render('login', {
+            error: 'Invalid email/admin number or password.'
+          });
+        }
+
+        try {
+          const account = userResults[0];
+          const passwordMatches = await bcrypt.compare(password, account.passwordHash);
+
+          if (!passwordMatches) {
+            return res.status(401).render('login', {
+              error: 'Invalid email/admin number or password.'
+            });
+          }
+
+          req.session.regenerate((sessionErr) => {
+            if (sessionErr) {
+              console.error('User session error:', sessionErr);
+              return res.status(500).render('login', {
+                error: 'Unable to log in right now. Please try again.'
+              });
+            }
+
+            req.session.user = {
+              accountId: account.accountId,
+              firstName: account.firstName,
+              lastName: account.lastName,
+              email: account.email
+            };
+
+            req.session.save((saveErr) => {
+              if (saveErr) {
+                console.error('User session save error:', saveErr);
+                return res.status(500).render('login', {
+                  error: 'Unable to log in right now. Please try again.'
+                });
+              }
+              return res.redirect('/dashboard');
+            });
+          });
+        } catch (compareErr) {
+          console.error('User login error:', compareErr);
+          return res.status(500).render('login', {
+            error: 'Something went wrong. Please try again.'
+          });
+        }
+      });
+    } catch (adminCompareErr) {
+      console.error('Admin login error:', adminCompareErr);
+      return res.status(500).render('login', {
+        error: 'Something went wrong. Please try again.'
+      });
     }
-
-    req.session.user = {
-      accountId: account.accountId,
-      username: account.username,
-      fullName: `${account.firstName} ${account.lastName}`,
-      email: account.email
-    };
-
-    return res.redirect(303, '/events');
-  } catch (err) {
-    return res.status(500).render('login', { error: 'Server error. Please try again.' });
-  }
+  });
 });
 
+// Logout
 app.post('/logout', (req, res) => {
   req.session.destroy(() => {
     res.redirect('/login');
   });
 });
 
-// Event routes (protected)
-app.get('/events', requireAuth, async (req, res) => {
-  try {
-    const [rows] = await db.promise().query(
-      'SELECT eventId, eventName, description, eventDate, startTime, endTime, eventScope FROM events WHERE headId = ? ORDER BY eventDate ASC',
-      [req.session.user.accountId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(200).send('<h1>My Events</h1><p>Create your first event</p>');
-    }
-
-    const list = rows
-      .map((e) => `<li><a href="/events/${e.eventId}">${escapeHtml(e.eventName)}</a></li>`)
-      .join('');
-    res.status(200).send(`<h1>My Events</h1><ul>${list}</ul>`);
-  } catch (err) {
-    res.status(500).send('Database error');
-  }
-});
-
-app.get('/events/new', requireAuth, (req, res) => {
-  res.status(200).send(`
-    <form action="/events" method="POST">
-      <input type="hidden" name="_csrf" value="${res.locals.csrfToken}">
-      <input type="text" name="eventName" value="">
-      <input type="text" name="description" value="">
-      <input type="date" name="eventDate" value="2026-12-01">
-      <input type="time" name="startTime" value="09:00">
-      <input type="time" name="endTime" value="12:00">
-      <input type="number" name="venueId" value="1">
-      <input type="text" name="eventScope" value="Department">
-      <input type="number" name="departmentId" value="1">
-      <button type="submit">Create Event</button>
-    </form>
-  `);
-});
-
-app.post('/events', requireAuth, async (req, res) => {
-  const {
-    eventName = '',
-    description = '',
-    organizers = '',
-    eventDate = '2026-12-01',
-    startTime = '09:00:00',
-    endTime = '12:00:00',
-    venueId = 1,
-    eventScope = 'Department',
-    departmentId = 1
-  } = req.body || {};
-
-  const trimmedDesc = String(description).trim();
-  const trimmedName = String(eventName).trim();
-
-  if (trimmedName.length < 3 || trimmedDesc.length < 5 || trimmedDesc.length > 255) {
-    return res.status(422).send(`
-      <p>Description must be 5–255 characters.</p>
-      <form action="/events" method="POST">
-        <input type="hidden" name="_csrf" value="${res.locals.csrfToken}">
-        <input type="text" name="eventName" value="${escapeHtml(eventName)}">
-        <input type="text" name="description" value="${escapeHtml(description)}">
-      </form>
-    `);
-  }
-
-  try {
-    await db.promise().query(
-      `INSERT INTO events (eventName, description, headId, coHeadId, organizers, eventDate, startTime, endTime, venueId, eventScope, departmentId)
-       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        trimmedName,
-        trimmedDesc,
-        req.session.user.accountId,
-        String(organizers).trim() || null,
-        eventDate,
-        startTime,
-        endTime,
-        Number(venueId),
-        eventScope,
-        departmentId ? Number(departmentId) : null
-      ]
-    );
-    return res.redirect(303, '/events');
-  } catch (err) {
-    return res.status(500).send('Database error');
-  }
-});
-
-app.get('/events/:id', requireAuth, async (req, res) => {
-  try {
-    const [rows] = await db.promise().query(
-      'SELECT eventId, eventName, description, eventDate FROM events WHERE eventId = ? AND headId = ? LIMIT 1',
-      [Number(req.params.id), req.session.user.accountId]
-    );
-    const event = rows[0];
-    if (!event) {
-      return res.status(404).send('Event not found');
-    }
-    res.status(200).send(`<h1>${escapeHtml(event.eventName)}</h1><p>${escapeHtml(event.description)}</p>`);
-  } catch (err) {
-    res.status(500).send('Database error');
-  }
-});
-
-// Staff reports route
-app.get('/admin/reports', requireAuth, requireStaff, async (req, res) => {
-  try {
-    const [rows] = await db.promise().query('SELECT COUNT(*) AS totalEvents FROM events');
-    res.status(200).send(`<h1>Admin Reports</h1><p>Total events: ${rows[0].totalEvents}</p>`);
-  } catch (err) {
-    res.status(500).send('Database error');
-  }
-});
+if (require.main === module) {
+  const PORT = Number(process.env.PORT || 3000);
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
 
 module.exports = app;
 module.exports.db = db;
