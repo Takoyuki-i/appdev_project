@@ -1,0 +1,46 @@
+PS C:\Users\L. L490\appdev_project> npx vitest run --reporter=verbose
+◇ injected env (6) from .env.test
+
+ RUN  v5.1.2 C:/Users/L. L490/appdev_project
+
+
+
+
+stdout | tests/routes.test.js
+Connected to MySQL
+
+
+ ✓ tests/routes.test.js > public routes > GET /health reports ok 55ms
+ ✓ tests/routes.test.js > anonymous access > redirects an anonymous user away from /events 13ms
+
+ ✓ tests/routes.test.js > POST /events as user s1 > rejects an invalid description with 422 and keeps what was typed 24ms
+ ✓ tests/routes.test.js > POST /events as user s1 > redirects with 303 after a valid submission 22ms
+ ✓ tests/routes.test.js > POST /events as user s1 > refuses a POST without a CSRF token 11ms
+
+ ✓ tests/routes.test.js > ownership and roles > user s2 cannot read event 7, which belongs to s1 212ms
+
+ ✓ tests/routes.test.js > ownership and roles > user s1 can read their own event 7 244ms
+
+ ✓ tests/routes.test.js > ownership and roles > a student is refused the staff reports page with 403 234ms
+
+ ✓ tests/routes.test.js > ownership and roles > staff can open the reports page 243ms
+ ✓ tests/routes.test.js > ownership and roles > a new user sees the empty state, not a blank table 246ms
+ ✓ tests/validation.test.js > validateRequest > accepts a valid request 13ms
+ ✓ tests/validation.test.js > validateRequest > rejects an unknown document type 2ms
+ ✓ tests/validation.test.js > validateRequest > purpose of 4 characters (below minimum) -> valid: false 1ms
+ ✓ tests/validation.test.js > validateRequest > purpose of 5 characters (exact minimum) -> valid: true 1ms
+ ✓ tests/validation.test.js > validateRequest > purpose of 255 characters (exact maximum) -> valid: true 0ms
+ ✓ tests/validation.test.js > validateRequest > purpose of 256 characters (above maximum) -> valid: false 1ms
+ ✓ tests/validation.test.js > validateRequest > rejects an empty purpose 1ms
+ ✓ tests/validation.test.js > validateRequest > rejects a purpose that is only spaces 1ms
+ ✓ tests/validation.test.js > validateRequest > trims surrounding whitespace before measuring 2ms
+ ✓ tests/validation.test.js > validateRequest > accepts ñ and apostrophes 1ms
+ ✓ tests/validation.test.js > validateRequest > handles a missing body without throwing 1ms
+
+ Test Files  2 passed (2)
+      Tests  21 passed (21)
+   Start at  00:54:53
+   Duration  6.71s (tests 55%, import 40%, worker 4%, transform 1%)
+
+    Isolate  2 workers spawned · ~706ms startup each (spawn + environment, per file)
+             at least ~706ms faster with isolate: false — reuses workers across files instead of one per file
