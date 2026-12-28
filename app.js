@@ -536,6 +536,87 @@ app.get('/admin', (req, res) => {
   res.render('admin');
 });
 
+// Registration page
+app.get('/register', (req, res) => {
+  if (req.session.admin) {
+    return res.redirect('/admin');
+  }
+  if (req.session.user) {
+    return res.redirect('/dashboard');
+  }
+  return res.render('register', { error: null });
+});
+
+// Handle user registration
+app.post('/register', (req, res) => {
+  const firstName = String(req.body.firstName || '').trim();
+  const lastName = String(req.body.lastName || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const confirmPassword = String(req.body.confirmPassword || '');
+
+  if (!firstName || !lastName || !email || !password || !confirmPassword) {
+    return res.status(400).render('register', {
+      error: 'Please complete all required fields.'
+    });
+  }
+
+  if (password.length < 8) {
+    return res.status(400).render('register', {
+      error: 'Password must be at least 8 characters.'
+    });
+  }
+
+  if (password !== confirmPassword) {
+    return res.status(400).render('register', {
+      error: 'Passwords do not match.'
+    });
+  }
+
+  db.query(
+    'SELECT accountId FROM accounts WHERE email = ? LIMIT 1',
+    [email],
+    async (err, existing) => {
+      if (err) {
+        console.error('Register lookup error:', err);
+        return res.status(500).render('register', {
+          error: 'Something went wrong. Please try again.'
+        });
+      }
+
+      if (existing.length > 0) {
+        return res.status(409).render('register', {
+          error: 'An account with that email already exists.'
+        });
+      }
+
+      try {
+        const passwordHash = await bcrypt.hash(password, 10);
+
+        db.query(
+          'INSERT INTO accounts (firstName, lastName, email, passwordHash) VALUES (?, ?, ?, ?)',
+          [firstName, lastName, email, passwordHash],
+          (insertErr) => {
+            if (insertErr) {
+              console.error('Register insert error:', insertErr);
+              return res.status(500).render('register', {
+                error: 'Unable to create your account right now. Please try again.'
+              });
+            }
+
+            return res.redirect('/login');
+          }
+        );
+      } catch (hashErr) {
+        console.error('Password hash error:', hashErr);
+        return res.status(500).render('register', {
+          error: 'Unable to create your account right now. Please try again.'
+        });
+      }
+    }
+  );
+});
+
 // Login page
 app.get('/login', (req, res) => {
   if (req.session.admin) {
