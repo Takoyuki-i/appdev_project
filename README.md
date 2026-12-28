@@ -28,9 +28,10 @@ https://dazzling-upliftment-production-e5ea9a7c.up.railway.app/
 
 ### Prerequisites
 
-- **Node.js** `>=20.0.0` and **npm**
-- **MySQL Server** (or MAMP/XAMPP with MySQL enabled)
-- **Git**
+Before you start, make sure you have:
+- **Node.js** `>=20.0.0` and **npm** (check with `node -v` and `npm -v`)
+- **Git** (check with `git --version`)
+- **MySQL Server** (or **XAMPP** / **MAMP** with MySQL running)
 
 ### Steps
 
@@ -45,37 +46,48 @@ https://dazzling-upliftment-production-e5ea9a7c.up.railway.app/
    npm ci
    ```
 
-3. **Create your local environment file:**
-   Copy `.env.example` to `.env`:
-   - On PowerShell (Windows):
+3. **Create your local `.env` file from `.env.example`:**
+   - **Windows (PowerShell):**
      ```powershell
      Copy-Item .env.example .env
      ```
-   - On macOS / Linux / Git Bash:
+   - **macOS / Linux / Git Bash:**
      ```bash
      cp .env.example .env
      ```
 
-4. **Generate a session secret and fill in `.env`:**
+4. **Generate a session secret:**
    ```bash
    node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
    ```
-   Open `.env` and set your local MySQL credentials (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`) and paste the generated hex string into `SESSION_SECRET`. Never commit `.env` to Git.
+   Open `.env` in a text editor and set:
+   - `DB_HOST=localhost`
+   - `DB_PORT=3306` *(change if your XAMPP/MAMP MySQL uses a different port, e.g., `8889`)*
+   - `DB_USER=root`
+   - `DB_PASSWORD=` *(your local MySQL password, or leave blank if your local root user has none)*
+   - `DB_NAME=event_managementdb`
+   - `SESSION_SECRET=` *(paste the 96-character hex string you generated above)*
+
+   Never commit `.env` to Git.
 
 5. **Create the database and import the schema:**
-   Start your MySQL server, create the database, and import `database/event_managementdb.sql`:
-   ```bash
-   mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS event_managementDB;"
-   mysql -u root -p event_managementDB < database/event_managementdb.sql
-   ```
+   Make sure your MySQL server is **started** first.
+   - **Using the MySQL CLI (Windows / macOS / Linux):**
+     ```bash
+     mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS event_managementdb;"
+     mysql -u root -p event_managementdb < database/event_managementdb.sql
+     ```
+   - **If `mysql` is not in your PATH (e.g., XAMPP / MAMP):**
+     Open **phpMyAdmin**, create a new database named `event_managementdb`, open the **Import** tab, choose `database/event_managementdb.sql`, and click **Import**.
 
 6. **Start the application:**
    ```bash
    npm start
    ```
 
-7. **Open the app in your browser:**
-   Visit `http://localhost:3000` (or the `PORT` value set in your `.env`). Check `http://localhost:3000/health` to confirm it returns `{"status":"ok"}`.
+7. **Verify it is running:**
+   - Open `http://localhost:3000` (or the `PORT` set in your `.env`).
+   - Open `http://localhost:3000/health` and confirm it returns `{"status":"ok"}`.
 
 ## 5. Environment Variables
 
